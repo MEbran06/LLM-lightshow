@@ -1,32 +1,10 @@
 # Running a LLM on the ESP32
-![LLM on ESP32](/ESP32_LLM.jpg)
-![LLM Output](/llm_output.gif)
 
-## Summary
-I wanted to see if it was possible to run a Large Language Model (LLM) on the ESP32. Surprisingly it is possible, though probably not very useful.
+This project builds on top of this github repo: https://github.com/DaveBben/esp32-llm.git
 
-The "Large" Language Model used is actually quite small. It is a 260K parameter [tinyllamas checkpoint](https://huggingface.co/karpathy/tinyllamas/tree/main/stories260K) trained on the [tiny stories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset.
+It loads a small language model onto an ESP32 and uses it to generate a lightshow pattern based on a text prompt sent over UART.
 
-The LLM implementation is done using [llama.2c](https://github.com/karpathy/llama2.c) with minor optimizations to make it run faster on the ESP32.
+## Implementation Details
+The model is a small transformer-based language model trained on text sequences representing lightshow patterns. The training data consists of sequences of special tokens representing light patterns, separated by `<SEP>` tokens, and ending with an `<EOT>` token. The model is trained to predict the next token in the sequence given the previous tokens.
 
-## Hardware
-LLMs require a great deal of memory. Even this small one still requires 1MB of RAM. I used the [ESP32-S3FH4R2](https://www.mouser.com/ProductDetail/Espressif-Systems/ESP32-S3FH4R2?qs=tlsG%2FOw5FFjPrwkmZSBQNA%3D%3D) because it has 2MB of embedded PSRAM.
-
-## Optimizing Llama2.c for the ESP32
-
-With the following changes to `llama2.c`, I am able to achieve **19.13 tok/s**:
-
-1. Utilizing both cores of the ESP32 during math heavy operations.
-2. Utilizing some special [dot product functions](https://github.com/espressif/esp-dsp/tree/master/modules/dotprod/float) from the [ESP-DSP library](https://github.com/espressif/esp-dsp) that are designed for the ESP32-S3. These functions utilize some of the [few SIMD instructions](https://bitbanksoftware.blogspot.com/2024/01/surprise-esp32-s3-has-few-simd.html) the ESP32-S3 has.
-3. Maxing out CPU speed to 240 MHz and PSRAM speed to 80MHZ and increasing the instruction cache size.
-
-
-## Setup
-This requires the [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/index.html#installation) toolchain to be installed
-
-```
-idf.py build
-idf.py -p /dev/{DEVICE_PORT} flash
-```
-
-
+The ESP32 code loads the trained model and tokenizer, receives text prompts over UART, encodes them into tokens, and generates continuations using the model. The generated tokens are then decoded back into light pattern commands, which are sent to the LED hardware to create the lightshow.

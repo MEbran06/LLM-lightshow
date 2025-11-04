@@ -700,148 +700,81 @@ int str_lookup(char *str, TokenIndex *sorted_vocab, int vocab_size)
     return res != NULL ? res->id : -1;
 }
 
-void encode(Tokenizer *t, char *text, int8_t bos, int8_t eos, int *tokens, int *n_tokens)
-{
-    // encode the string text (input) into an upper-bound preallocated tokens[] array
-    // bos != 0 means prepend the BOS token (=1), eos != 0 means append the EOS token (=2)
-    if (text == NULL)
-    {
-        ESP_LOGE(TAG, "cannot encode NULL text");
-        exit(EXIT_FAILURE);
-    }
+// add near the top of llm.c (helper)
+static int tok_lookup(Tokenizer *t, const char *s) {
+    // assumes t->sorted_vocab already built
+    return str_lookup((char*)s, t->sorted_vocab, t->vocab_size);
+}
 
-    if (t->sorted_vocab == NULL)
-    {
-        // lazily malloc and sort the vocabulary
+void encode(Tokenizer *t, char *text, int8_t bos, int8_t eos,
+            int *tokens, int *n_tokens) {
+    if (!text) {
+        ESP_LOGE("LLM", "cannot encode NULL text");
+        *n_tokens = 0;
+        return;
+    }
+    // lazily build sorted vocab (for binary search)
+    if (t->sorted_vocab == NULL) {
         t->sorted_vocab = malloc(t->vocab_size * sizeof(TokenIndex));
-        for (int i = 0; i < t->vocab_size; i++)
-        {
+        for (int i = 0; i < t->vocab_size; i++) {
             t->sorted_vocab[i].str = t->vocab[i];
-            t->sorted_vocab[i].id = i;
+            t->sorted_vocab[i].id  = i;
         }
         qsort(t->sorted_vocab, t->vocab_size, sizeof(TokenIndex), compare_tokens);
     }
 
-    // create a temporary buffer that will store merge candidates of always two consecutive tokens
-    // *2 for concat, +1 for null terminator +2 for UTF8 (in case max_token_length is 1)
-    char *str_buffer = malloc((t->max_token_length * 2 + 1 + 2) * sizeof(char));
-    size_t str_len = 0;
-
-    // start at 0 tokens
     *n_tokens = 0;
 
-    // add optional BOS (=1) token, if desired
-    if (bos)
-        tokens[(*n_tokens)++] = 1;
-
-    // add_dummy_prefix is true by default
-    // so prepend a dummy prefix token to the input string, but only if text != ""
-    // TODO: pretty sure this isn't correct in the general case but I don't have the
-    // energy to read more of the sentencepiece code to figure out what it's doing
-    if (text[0] != '\0')
-    {
-        int dummy_prefix = str_lookup(" ", t->sorted_vocab, t->vocab_size);
-        tokens[(*n_tokens)++] = dummy_prefix;
+    // optional BOS (dynamic lookup; safe if not present)
+    if (bos) {
+        int bos_id = tok_lookup(t, "<s>");
+        if (bos_id >= 0) tokens[(*n_tokens)++] = bos_id;
     }
 
-    // Okay UTF-8 time. This will get messy. Here is the reference from Wikipedia:
-    // Code point ↔ UTF-8 conversion
-    // First code point	Last code point	Byte 1	Byte 2	Byte 3	Byte 4
-    // U+0000	U+007F	    0xxxxxxx
-    // U+0080	U+07FF	    110xxxxx	10xxxxxx
-    // U+0800	U+FFFF	    1110xxxx	10xxxxxx	10xxxxxx
-    // U+10000	U+10FFFF    11110xxx	10xxxxxx	10xxxxxx	10xxxxxx
+    // resolve space token id once (SentencePiece-style '▁' first, fallback " ")
+    const int id_space_spm = tok_lookup(t, "▁");
+    const int id_space_lit = tok_lookup(t, " ");
+    const int id_space = (id_space_spm >= 0) ? id_space_spm : id_space_lit;
 
-    // process the raw (UTF-8) byte sequence of the input string
-    for (char *c = text; *c != '\0'; c++)
-    {
-
-        // reset buffer if the current byte is ASCII or a leading byte
-        // 0xC0 is 11000000, so (*c & 0xC0) keeps the first 2 bits and zeros the rest
-        // 0x80 is 10000000
-        // in UTF-8, all continuation bytes start with "10" in first two bits
-        // so in English this is: "if this byte is not a continuation byte"
-        if ((*c & 0xC0) != 0x80)
-        {
-            // this byte must be either a leading byte (11...) or an ASCII char (0x...)
-            // => reset our location, as we're starting a new UTF-8 codepoint
-            str_len = 0;
-        }
-
-        // append the current byte to the buffer
-        str_buffer[str_len++] = *c; // ++ is post-increment, incremented after this line
-        str_buffer[str_len] = '\0';
-
-        // while the next character is a continuation byte, continue appending
-        // but if there are too many of them, just stop to avoid overruning str_buffer size.
-        if ((*(c + 1) & 0xC0) == 0x80 && str_len < 4)
-        {
+    const char *p = text;
+    while (*p) {
+        // if we’re on whitespace, collapse the entire run to ONE space token
+        if (isspace((unsigned char)*p)) {
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (id_space >= 0) tokens[(*n_tokens)++] = id_space;
             continue;
         }
 
-        // ok c+1 is not a continuation byte, so we've read in a full codepoint
-        int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
+        // read a non-space “word”
+        char buf[64];
+        int bl = 0;
+        while (*p && !isspace((unsigned char)*p) && bl < (int)sizeof(buf)-1) {
+            buf[bl++] = *p++;
+        }
+        buf[bl] = '\0';
 
-        if (id != -1)
-        {
-            // we found this codepoint in vocab, add it as a token
-            tokens[(*n_tokens)++] = id;
+        // (defensive) trim trailing CR/LF inside the word
+        while (bl > 0 && (buf[bl-1] == '\r' || buf[bl-1] == '\n')) {
+            buf[--bl] = '\0';
         }
-        else
-        {
-            // byte_fallback encoding: just encode each byte as a token
-            // +3 is here because the first 3 vocab elements are <unk>, <s>, </s>
-            // so the individual bytes only start at index 3
-            for (int i = 0; i < str_len; i++)
-            {
-                tokens[(*n_tokens)++] = (unsigned char)str_buffer[i] + 3;
-            }
+        if (bl == 0) continue;
+
+        int id = tok_lookup(t, buf);
+        if (id < 0) {
+            ESP_LOGW("LLM", "Unknown token: '%s'", buf);
+            continue;
         }
-        str_len = 0; // protect against a sequence of stray UTF8 continuation bytes
+        tokens[(*n_tokens)++] = id;
     }
 
-    // merge the best consecutive pair each iteration, according the scores in vocab_scores
-    while (1)
-    {
-        v4sf best_score = -1e10;
-        int best_id = -1;
-        int best_idx = -1;
-
-        for (int i = 0; i < (*n_tokens - 1); i++)
-        {
-            // check if we can merge the pair (tokens[i], tokens[i+1])
-            sprintf(str_buffer, "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
-            int id = str_lookup(str_buffer, t->sorted_vocab, t->vocab_size);
-            if (id != -1 && t->vocab_scores[id] > best_score)
-            {
-                // this merge pair exists in vocab! record its score and position
-                best_score = t->vocab_scores[id];
-                best_id = id;
-                best_idx = i;
-            }
-        }
-
-        if (best_idx == -1)
-        {
-            break; // we couldn't find any more pairs to merge, so we're done
-        }
-
-        // merge the consecutive pair (best_idx, best_idx+1) into new token best_id
-        tokens[best_idx] = best_id;
-        // delete token at position best_idx+1, shift the entire sequence back 1
-        for (int i = best_idx + 1; i < (*n_tokens - 1); i++)
-        {
-            tokens[i] = tokens[i + 1];
-        }
-        (*n_tokens)--; // token length decreased
+    // optional EOS (dynamic lookup)
+    if (eos) {
+        int eos_id = tok_lookup(t, "</s>");
+        if (eos_id >= 0) tokens[(*n_tokens)++] = eos_id;
     }
-
-    // add optional EOS (=2) token, if desired
-    if (eos)
-        tokens[(*n_tokens)++] = 2;
-
-    free(str_buffer);
 }
+
+
 
 // ----------------------------------------------------------------------------
 // The Sampler, which takes logits and returns a sampled token
@@ -1018,31 +951,35 @@ long time_in_ms()
 // ----------------------------------------------------------------------------
 // generation loop
 
-char** generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *prompt, int steps, generated_complete_cb cb_done)
+char** generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler,
+                char *prompt, int steps, generated_complete_cb cb_done)
 {
-    char *empty_prompt = "";
-    if (prompt == NULL)
-    {
-        prompt = empty_prompt;
-    }
+    if (!prompt) prompt = "";
 
-    // encode the (string) prompt into tokens sequence
+    // Encode prompt
     int num_prompt_tokens = 0;
-    int *prompt_tokens = (int *)malloc((strlen(prompt) + 3) * sizeof(int)); // +3 for '\0', ?BOS, ?EOS
-    encode(tokenizer, prompt, 1, 0, prompt_tokens, &num_prompt_tokens);
-    if (num_prompt_tokens < 1)
-    {
-        ESP_LOGE(TAG, "something is wrong, expected at least 1 prompt token");
-        exit(EXIT_FAILURE);
+    int *prompt_tokens = malloc((strlen(prompt) + 3) * sizeof(int));
+    if (!prompt_tokens) return NULL;
+    encode(tokenizer, prompt, 0, 0, prompt_tokens, &num_prompt_tokens);
+    if (num_prompt_tokens < 1) {
+        free(prompt_tokens);
+        return NULL;
     }
 
-    // start the main loop
-    long start = 0;               // used to time our code, only initialized after first iteration
-    int next;                     // will store the next token in the sequence
-    int token = prompt_tokens[0]; // kick off with the first token in the prompt
-    int pos = 0;                  // position in the sequence
-    char** tokens_gen = (char**)malloc(sizeof(char*)*24);
+    // Allocate enough space for all possible generated tokens
+    char **tokens_gen = (char **)calloc(steps + 1, sizeof(char *));  // +1 for NULL terminator
+    if (!tokens_gen) {
+        free(prompt_tokens);
+        return NULL;
+    }
+
+    long start = 0;
+    int next;
+    int token = prompt_tokens[0];
+    int pos = 0;
     int i = 0;
+    char *piece = NULL;
+
     while (pos < steps)
     {
         // forward the transformer to get logits for the next token
@@ -1058,9 +995,13 @@ char** generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler
         {
             // otherwise sample the next token from the logits
             next = sample(sampler, logits);
-            tokens_gen[i] = (char*)malloc(sizeof(char)*10);
-            strcpy(tokens_gen[i], decode(tokenizer, token, next));
-            i++;
+            piece = decode(tokenizer, token, next);
+            if (piece) {
+                size_t len = strlen(piece) + 1;
+                tokens_gen[i] = malloc(len);
+                strcpy(tokens_gen[i], piece);
+                i++;
+            }
         }
         pos++;
 
@@ -1071,8 +1012,8 @@ char** generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler
         }
 
         // print the token as string, decode it with the Tokenizer object
-        char *piece = decode(tokenizer, token, next);
-        safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
+        piece = decode(tokenizer, token, next);
+        //safe_printf(piece); // same as printf("%s", piece), but skips "unsafe" bytes
         fflush(stdout);
         token = next;
 
@@ -1082,22 +1023,22 @@ char** generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler
             start = time_in_ms();
         }
     }
-    printf("\n");
 
-    // report achieved tok/s (pos-1 because the timer starts after first iteration)
-    if (pos > 1)
-    {
+    tokens_gen[i] = NULL;  // ensure NULL termination
+    free(prompt_tokens);
+
+    if (pos > 1) {
         long end = time_in_ms();
-        float tks = (pos - 1) / (double)(end - start) * 1000;
+        float tks = (pos - 1) / (double)(end - start) * 1000.0f;
         fprintf(stderr, "achieved tok/s: %f\n", tks);
         cb_done(tks);
     }
 
-    free(prompt_tokens);
     ESP_LOGI(TAG, "Generate complete");
-
     return tokens_gen;
 }
+
+
 
 void read_stdin(const char *guide, char *buffer, size_t bufsize)
 {
