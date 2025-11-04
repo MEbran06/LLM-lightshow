@@ -5,3 +5,5 @@ esp32-llm/managed_components/
 train_scripts/__pycache__/
 train_scripts/songs/
 train_scripts/dataset/
+train_scripts/run.exe
+train_scripts/runq.exe
