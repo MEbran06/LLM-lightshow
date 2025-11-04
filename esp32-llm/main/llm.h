@@ -115,6 +115,7 @@ char** generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler
 void free_sampler(Sampler* sampler);
 void free_transformer(Transformer* t);
 void free_tokenizer(Tokenizer* t);
+void encode(Tokenizer*, char*, int8_t, int8_t, int*, int*);
 
 
 #endif

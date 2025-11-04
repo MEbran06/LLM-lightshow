@@ -11,6 +11,12 @@
 #include <inttypes.h>
 #include "sdmmc_cmd.h"
 #include "esp_dsp.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/ringbuf.h"
+#include "driver/uart.h"
+
 
 static const char *TAG = "AUDIO_PLAYER";
 static const gpio_num_t led_pin = GPIO_NUM_4;
@@ -30,6 +36,10 @@ static const gpio_num_t led_pin = GPIO_NUM_4;
 #define I2S_BCK_PIN   8
 #define I2S_WS_PIN    7
 #define I2S_DATA_PIN  9
+
+// TX UART port and pin
+#define UART_PORT UART_NUM_1
+#define UART_TX_PIN 43
 
 // WAV header struct (44 bytes)
 typedef struct {
@@ -52,6 +62,11 @@ typedef struct {
 #define N_FFT_BINS N_SAMPLES/2
 #define HOP N_SAMPLES/2
 #define N_BINS 8
+// how many copies we buffer in ringbuffers (in bytes)
+#define RB_FRAMES 16
+
+static RingbufHandle_t rb_play = NULL;
+static RingbufHandle_t rb_fft  = NULL;
 
 static wav_header_t wav_hdr;
 
@@ -88,65 +103,6 @@ static inline uint16_t rd_u16le(FILE *f) {
     uint8_t b[2]; if (!fread_exact(b,2,f)) return 0;
     return (uint16_t)b[0] | ((uint16_t)b[1]<<8);
 }
-
-// static bool wav_read_header(FILE *f, wav_header_t *hdr, uint32_t *data_offset_out) {
-//     if (!f || !hdr || !data_offset_out) return false;
-//     memset(hdr, 0, sizeof(*hdr));
-
-//     // RIFF + WAVE
-//     if (!fread_exact(hdr->riff, 4, f)) return false;
-//     if (memcmp(hdr->riff, "RIFF", 4) != 0) return false;
-
-//     hdr->chunk_size = rd_u32le(f);
-
-//     if (!fread_exact(hdr->wave, 4, f)) return false;
-//     if (memcmp(hdr->wave, "WAVE", 4) != 0) return false;
-
-//     bool have_fmt  = false;
-//     bool have_data = false;
-//     uint32_t data_offset = 0;
-
-//     while (!have_fmt || !have_data) {
-//         char id[4];
-//         if (!fread_exact(id, 4, f)) return false;
-//         uint32_t sz = rd_u32le(f);
-
-//         if (memcmp(id, "fmt ", 4) == 0) {
-//             memcpy(hdr->fmt, "fmt ", 4);
-//             hdr->subchunk1_size = sz;
-//             if (sz < 16) return false; // PCM base fmt
-
-//             long start = ftell(f);
-//             hdr->audio_format    = rd_u16le(f);
-//             hdr->num_channels    = rd_u16le(f);
-//             hdr->sample_rate     = rd_u32le(f);
-//             hdr->byte_rate       = rd_u32le(f);
-//             hdr->block_align     = rd_u16le(f);
-//             hdr->bits_per_sample = rd_u16le(f);
-
-//             // Skip any fmt extension
-//             long consumed = ftell(f) - start;
-//             if ((uint32_t)consumed < sz) fseek(f, sz - consumed, SEEK_CUR);
-
-//             have_fmt = true;
-//         } else if (memcmp(id, "data", 4) == 0) {
-//             memcpy(hdr->data_header, "data", 4);
-//             hdr->data_size = sz;
-//             data_offset = (uint32_t)ftell(f);
-//             fseek(f, sz, SEEK_CUR);
-//             have_data = true;
-//         } else {
-//             // unknown chunk, skip
-//             fseek(f, sz, SEEK_CUR);
-//         }
-
-//         // word-alignment pad for odd-sized chunks
-//         if (sz & 1) fseek(f, 1, SEEK_CUR);
-//     }
-
-//     *data_offset_out = data_offset;
-//     return true;
-// }
 
 static void slide_and_append(float *dst, int N, int H, const float *src_new, int count) {
     if (H > N) return;
@@ -203,7 +159,18 @@ static void process_fft_frame(void) {
     condense_mono_bins_log();
 }
 
-
+static void init_uart_tx(void) {
+    const uart_config_t uart_config = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+    };
+    uart_driver_install(UART_PORT, 1024, 0, 0, NULL, 0);
+    uart_param_config(UART_PORT, &uart_config);
+    uart_set_pin(UART_PORT, UART_TX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+}
 
 static i2s_chan_handle_t tx_chan;
 
@@ -276,30 +243,6 @@ static void init_sdcard(void) {
 static float tmpL[HOP] __attribute__((aligned(16)));  // If you prefer direct-tail fill, you can delete these.
 static float tmpR[HOP] __attribute__((aligned(16)));
 
-// typedef struct wav_args {
-//     FILE *f;
-//     wav_header_t *hdr;
-// } wav_args;
-
-// static void play_wav(void *args) {
-//     wav_args *w_args = (wav_args*)args;
-//     wav_header_t *hdr = w_args->hdr;
-//     FILE *f = w_args->f;
-
-//     const uint32_t bytes_per_frame = hdr->num_channels * 2; // 16-bit
-//     const size_t chunk_bytes = HOP * bytes_per_frame;
-
-// }
-
-// static void fft_comm(void *args) {
-//     wav_args* w_args = (wav_args*)args;
-//     wav_header_t *hdr = w_args->hdr;
-//     FILE *f = w_args->f;
-
-//     const uint32_t bytes_per_frame = hdr->num_channels * 2; // 16-bit
-//     const size_t chunk_bytes = HOP * bytes_per_frame;
-// }
-
 void print_raw_frames() {
     printf("Raw frequency bins: %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f",
     bins8[0], bins8[1], bins8[2], bins8[3], bins8[4], bins8[5], bins8[6], bins8[7]);
@@ -325,72 +268,121 @@ void print_text_frames() {
     printf("\n");
 }
 
-static void play_wav_file(FILE *f) {
-    ESP_LOGI(TAG, "Starting FFT transformation");
-    
-    float sr = (float)wav_hdr.sample_rate;
-    int win = N_SAMPLES;
-    int hop = HOP;
-    int bins = N_SAMPLES / 2;
-    float frame_ms = 1000.0f * win / sr;
-    float hop_ms   = 1000.0f * hop / sr;
-    float hz_per_bin = sr / (float)win;
+void print_uart_frames(void) {
+    char buf[128];
+    int len = 0;
 
-    // Print the shape of the frame collected
-    ESP_LOGI("FFTINFO",
-            "Frame shape: channels=2, bins=%d per channel (total=%d); "
-            "window=%d samples, hop=%d samples; "
-            "frame=%.2f ms, hop=%.2f ms; %.2f Hz/bin",
-            bins, 2*bins, win, hop, frame_ms, hop_ms, hz_per_bin);
+    // Start frame
+    len += snprintf(&buf[len], sizeof(buf) - len, "<FRAME> ");
 
-    // vTaskDelay(pdMS_TO_TICKS(8000));
-
-    if (dsps_fft2r_init_fc32(NULL, CONFIG_DSP_MAX_FFT_SIZE) != ESP_OK) {
-        ESP_LOGE(TAG, "FFT init failed");
-        return;
+    // Write all bins as HIGH/LOW
+    for (size_t b = 0; b < N_BINS; b++) {
+        len += snprintf(&buf[len], sizeof(buf) - len, "%s ",
+                        (bins8[b] > 0.05f) ? "HIGH" : "LOW");
+        if (len >= sizeof(buf)) break;  // prevent overflow
     }
-    dsps_wind_hann_f32(wind, N_SAMPLES);
 
-    uint8_t bytes_per_frame = wav_hdr.num_channels * 2;
+    // End frame with <SEP> + newline
+    len += snprintf(&buf[len], sizeof(buf) - len, "<SEP>\n");
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
 
-    const int chunk_bytes = HOP * bytes_per_frame;
+    buf[len] = '\0'; // ensure null-terminated in memory
 
+    // Write to UART
+    uart_write_bytes(UART_PORT, buf, len);
+}
+
+
+
+// Reader task: reads HOP frames from file and sends to two ringbuffers.
+static void wav_reader_task(void *pvParameters) {
+    FILE *f = (FILE *)pvParameters;
+    if (!f) {
+        ESP_LOGE(TAG, "wav_reader_task: file is NULL");
+        vTaskDelete(NULL);
+    }
+
+    const uint32_t bytes_per_frame = wav_hdr.num_channels * (wav_hdr.bits_per_sample / 8);
+    const size_t chunk_bytes = HOP * bytes_per_frame;
+
+    // allocate DMA-capable buffer for read
     uint8_t *pcm_buf = heap_caps_malloc(chunk_bytes, MALLOC_CAP_DMA);
     if (!pcm_buf) {
-        ESP_LOGE(TAG, "Failed to alloc pcm_buf %u", (unsigned)chunk_bytes);
-        return;
+        ESP_LOGE(TAG, "wav_reader_task: failed to alloc pcm_buf");
+        vTaskDelete(NULL);
     }
+
     size_t bytes_read;
-    size_t bytes_written;
-    
     unsigned int frame_count = 0;
 
     while ((bytes_read = fread(pcm_buf, 1, chunk_bytes, f)) > 0) {
         frame_count++;
-        // esp_err_t wr = i2s_channel_write(tx_chan, pcm_buf, bytes_read, &bytes_written, portMAX_DELAY);
-        // if (wr == ESP_ERR_TIMEOUT) {
-        //     ESP_LOGI(TAG, "ESP_ERR_TIMEOUT encountered, restarting");
-        //     vTaskDelay(1);
-        //     continue; // try again next loop
-        // } else if (wr != ESP_OK) {
-        //     ESP_LOGW(TAG, "i2s write err=%s wrote=%u of %u", esp_err_to_name(wr), (unsigned)bytes_written, (unsigned)bytes_read);
-        //     // continue anyway; skip analysis this iteration
-        //     vTaskDelay(1);
-        //     continue;
-        // }
 
-        // Convert to float and slide into FFT frame
-        const int samples_read = bytes_read / bytes_per_frame; // frames per channel
-        // Safety: samples_read must be <= HOP because we set want<=chunk_bytes
-        if (samples_read > HOP) {
-            ESP_LOGW(TAG, "samples_read(%d) > HOP(%d) — clamping", samples_read, HOP);
+        // send to playback ringbuffer (copy). block if rb full
+        if (xRingbufferSend(rb_play, pcm_buf, bytes_read, pdMS_TO_TICKS(50)) != pdTRUE) {
+            // playback ring buffer full; prefer dropping older data than blocking forever
+            ESP_LOGW(TAG, "rb_play full; dropping frame %u", frame_count);
         }
 
+        // send to fft ringbuffer
+        if (xRingbufferSend(rb_fft, pcm_buf, bytes_read, pdMS_TO_TICKS(50)) != pdTRUE) {
+            ESP_LOGW(TAG, "rb_fft full; dropping frame %u", frame_count);
+        }
+
+        // small yield to let consumer run (tight loop otherwise)
+        taskYIELD();
+    }
+
+    heap_caps_free(pcm_buf);
+    ESP_LOGI(TAG, "wav_reader_task: EOF, frames=%u", frame_count);
+
+    // notify consumer tasks - send zero-length item or simply delete tasks later.
+    vTaskDelete(NULL);
+}
+
+// Decoder task: reads raw PCM chunks from rb_play and writes them to I2S
+static void decoder_task(void *pvParameters) {
+    size_t item_size;
+    uint8_t *item;
+    esp_err_t ret;
+    size_t bytes_written;
+
+    while (1) {
+        item = (uint8_t *)xRingbufferReceive(rb_play, &item_size, portMAX_DELAY);
+        if (!item) continue;
+
+        // Write to I2S channel - tx_chan is your i2s_chan_handle_t
+        // Note: i2s_channel_write expects pointer to buffer and size
+        ret = i2s_channel_write(tx_chan, item, item_size, &bytes_written, portMAX_DELAY);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "i2s write err=%s wrote=%u/%u", esp_err_to_name(ret), (unsigned)bytes_written, (unsigned)item_size);
+        }
+
+        // return item to ringbuffer
+        vRingbufferReturnItem(rb_play, (void *)item);
+    }
+}
+
+// FFT task: reads raw PCM chunks from rb_fft, converts to float, slides into x1/x2 and processes.
+static void fft_task(void *pvParameters) {
+    size_t item_size;
+    uint8_t *item;
+    const uint32_t bytes_per_frame = wav_hdr.num_channels * (wav_hdr.bits_per_sample/8);
+
+    // temporary buffer for conversion (HOP samples)
+    // tmpL/tmpR already exist in your file
+    while (1) {
+        item = (uint8_t *)xRingbufferReceive(rb_fft, &item_size, portMAX_DELAY);
+        if (!item) continue;
+
+        // item_size should be <= chunk_bytes (HOP * bytes_per_frame)
+        const int samples_read = item_size / bytes_per_frame;
+        // convert 16-bit PCM to float in tmpL/tmpR
+        const int16_t *p16 = (const int16_t *)item;
         for (int i = 0; i < HOP; i++) {
             if (i < samples_read) {
-                const int16_t *p = (const int16_t *)pcm_buf + i * wav_hdr.num_channels;
-                int16_t l = p[0];
-                int16_t r = (wav_hdr.num_channels == 2) ? p[1] : p[0];
+                int16_t l = p16[i * wav_hdr.num_channels + 0];
+                int16_t r = (wav_hdr.num_channels == 2) ? p16[i * wav_hdr.num_channels + 1] : l;
                 tmpL[i] = (float)l / 32768.0f;
                 tmpR[i] = (float)r / 32768.0f;
             } else {
@@ -399,84 +391,72 @@ static void play_wav_file(FILE *f) {
             }
         }
 
+        // slide into fft window and process
         slide_and_append(x1, N_SAMPLES, HOP, tmpL, HOP);
         slide_and_append(x2, N_SAMPLES, HOP, tmpR, HOP);
 
         process_fft_frame();
-        const char frame[] = "<FRAME> ";
-        const char sep[] = "<SEP>";
-        char text[sizeof(frame) + N_BINS * 5 + sizeof(sep)];
 
-        int p = strlen(frame);     
-        strcpy(text, frame);      
+        // do what you do with bins8 (print, send over UART, wifi, etc)
+        // Example: print a small status
+        print_uart_frames();
 
-        for (size_t b = 0; b < N_BINS; b++) {
-            if (bins8[b] > 0.05f) {
-                strcpy(text + p, "HIGH ");
-                p += 5;
-            } else {
-                strcpy(text + p, "LOW ");
-                p += 4;
-            }
-        }
-
-        strcpy(text + p, sep);
-        text[p  + strlen(sep)] = '\0';
-        printf("%s   %d\n", text, frame_count);
+        // return item
+        vRingbufferReturnItem(rb_fft, (void *)item);
     }
-
-    heap_caps_free(pcm_buf);
-    gpio_set_level(led_pin, 0);
-
-    ESP_LOGI(TAG, "All Done! %d frames", frame_count);
 }
 
-void app_main(void) {
-    vTaskDelay(pdMS_TO_TICKS(3000));
 
-    ESP_LOGI(TAG, "Starting SD card bring-up test");
-    
-    
+void app_main(void) {
+    //vTaskDelay(pdMS_TO_TICKS(3000));
+    //ESP_LOGI(TAG, "Starting SD card bring-up test");
+    init_uart_tx();
+    ESP_LOGI(TAG, "UART TX initialized");
     init_sdcard();
-    
+
     FILE *wav_f = fopen("/sdcard/001.wav", "rb");
     if (!wav_f) {
         ESP_LOGE(TAG, "File not found");
         return;
     }
     fread(&wav_hdr, sizeof(wav_hdr), 1, wav_f);
-    ESP_LOGI("Main", "%d", (int)wav_hdr.sample_rate);
-    
+
     init_i2s();
 
     gpio_reset_pin(led_pin);
     gpio_set_direction(led_pin, GPIO_MODE_OUTPUT);
     gpio_set_level(led_pin, 1);
 
-    // xTaskCreatePinnedToCore(
-    //     play_wav,        // Task function
-    //     "wav file player",           // Task name
-    //     4096,               // Stack size (in bytes)
-    //     NULL,               // Task parameter
-    //     1,                  // Task priority
-    //     NULL,               // Task handle
-    //     0                   // Core ID (0 for CPU0)
-    // );
+    // compute chunk_bytes (same as tasks expect)
+    const uint32_t bytes_per_frame = wav_hdr.num_channels * (wav_hdr.bits_per_sample / 8);
+    const size_t chunk_bytes = HOP * bytes_per_frame;
 
-    // xTaskCreatePinnedToCore(
-    //     fft_comm,              // Task function
-    //     "fft",           // Task name
-    //     4096,               // Stack size (in bytes)
-    //     NULL,               // Task parameter
-    //     1,                  // Task priority
-    //     NULL,               // Task handle
-    //     1                   // Core ID (1 for CPU1)
-    // );
-    
-    ESP_LOGI(TAG, "%d", configNUM_CORES);
+    // Create ringbuffers large enough for several frames:
+    rb_play = xRingbufferCreate(chunk_bytes * RB_FRAMES, RINGBUF_TYPE_BYTEBUF);
+    rb_fft  = xRingbufferCreate(chunk_bytes * RB_FRAMES, RINGBUF_TYPE_BYTEBUF);
+    if (!rb_play || !rb_fft) {
+        ESP_LOGE(TAG, "Failed to create ringbuffers");
+        if (rb_play) vRingbufferDelete(rb_play);
+        if (rb_fft)  vRingbufferDelete(rb_fft);
+        fclose(wav_f);
+        return;
+    }
 
+    // initialize FFT library here (once)
+    if (dsps_fft2r_init_fc32(NULL, CONFIG_DSP_MAX_FFT_SIZE) != ESP_OK) {
+        ESP_LOGE(TAG, "FFT init failed");
+        // proceed? you may choose to abort
+    }
+    dsps_wind_hann_f32(wind, N_SAMPLES);
 
-    play_wav_file(wav_f);
+    // Create tasks
+    // Reader: core 0, medium priority
+    xTaskCreatePinnedToCore(wav_reader_task, "wav_reader", 4096, wav_f, 1, NULL, 0);
+    // Decoder: core 1, higher priority to avoid underrun
+    xTaskCreatePinnedToCore(decoder_task, "decoder", 4096, NULL, 1, NULL, 1);
 
-    fclose(wav_f);
+    // FFT: core 0, lower priority
+    xTaskCreatePinnedToCore(fft_task, "fft", 8192, NULL, 1, NULL, 1);
+
+    // Do not call play_wav_file() any more
 }

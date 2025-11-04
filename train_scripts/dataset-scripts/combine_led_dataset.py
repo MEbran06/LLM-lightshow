@@ -40,7 +40,7 @@ for sid in songs:
                 cmd_line = " ".join([f"B{i}:OFF" for i in range(8)])
 
             # write combined formatted line
-            f_out.write(f"{frame_prefix} {rest} <SEP> {cmd_line}\n")
+            f_out.write(f"{frame_prefix} {rest} {cmd_line}\n")
 
     print(f"✅ Combined {sid} → {out_path}")
 

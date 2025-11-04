@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ===============================================
-# Hackathon 2025 — Feature + Command Dataset Builder (Sum-Energy Version)
+# Hackathon 2025 — Balanced Feature + Command Dataset Builder (Mel-scale Version)
 # ===============================================
 
 import argparse, os
@@ -9,25 +9,40 @@ import numpy as np
 import librosa
 
 # ---------------- CONFIG ----------------
-SR = 44100            # sample rate
-N_FFT = 2048          # FFT size
-HOP = 512             # hop size
-NUM_BANDS = 8         # LED frequency bands
-ENERGY_THRESH = 0.05  # frame energy threshold
-SENSITIVITY = 1     # higher = fewer LEDs ON
+SR = 44100             # sample rate
+N_FFT = 2048           # FFT size
+HOP = 512              # hop size
+NUM_BANDS = 8          # LED frequency bands
+FRAME_ENERGY_THRESH = 0.05   # skip silent frames (0–1 normalized)
+SENSITIVITY = 1.0      # higher = fewer LEDs ON
+SOFT_SILENCE = True     # if True, fade LEDs during silence
 
-# ---------------- BAND COMPUTATION ----------------
-def compute_bands(y):
-    S = np.abs(librosa.stft(y, n_fft=N_FFT, hop_length=HOP))
-    freqs = librosa.fft_frequencies(sr=SR, n_fft=N_FFT)
-    edges = np.geomspace(20, 16000, num=NUM_BANDS + 1)
-    bands = []
-    for i in range(NUM_BANDS):
-        idx = np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0]
-        bands.append(np.mean(S[idx, :], axis=0) if len(idx) else np.zeros(S.shape[1]))
-    B = np.vstack(bands)
-    B /= np.max(B) + 1e-9
-    return B
+# ---------------- MEL BAND COMPUTATION ----------------
+def compute_mel_bands(y):
+    S = np.abs(librosa.stft(y, n_fft=N_FFT, hop_length=HOP))**2
+    mel = librosa.feature.melspectrogram(S=S, sr=SR, n_mels=NUM_BANDS, fmin=20, fmax=16000)
+    mel_db = librosa.power_to_db(mel, ref=np.max)
+
+    # Normalize by percentile (robust to loudness)
+    mel_norm = (mel_db - np.percentile(mel_db, 5, axis=1, keepdims=True)) / (
+        np.percentile(mel_db, 95, axis=1, keepdims=True)
+        - np.percentile(mel_db, 5, axis=1, keepdims=True)
+        + 1e-9
+    )
+    mel_norm = np.clip(mel_norm, 0, 1)
+
+    # Equalize each band's variance
+    mel_norm = (mel_norm - mel_norm.mean(axis=1, keepdims=True)) / (
+        mel_norm.std(axis=1, keepdims=True) + 1e-6
+    )
+    mel_norm = (mel_norm - mel_norm.min()) / (mel_norm.max() - mel_norm.min() + 1e-6)
+
+    # Apply gentle gain increasing toward high frequencies
+    freq_boost = np.linspace(1.0, 1.5, mel_norm.shape[0])
+    mel_norm *= freq_boost[:, None]
+    mel_norm = np.clip(mel_norm, 0, 1)
+
+    return mel_norm
 
 # ---------------- FRAME COMPRESSION ----------------
 def compress_frames(bands, avg_n=1):
@@ -45,65 +60,70 @@ def compress_frames(bands, avg_n=1):
 def build_grouped_commands_synced(bands, energy, energy_thresh, sensitivity):
     """
     For each frame:
-      - if energy <= energy_thresh → ALL OFF
-      - else threshold per frame = mean(frame) * sensitivity
-    Returns one T<i> line per frame (same length as features).
+      - If energy <= energy_thresh → optionally dim LEDs (soft silence)
+      - Else use the same per-band, local median threshold rule as features.
+    Returns one line per frame (<EOT> terminated).
     """
     out = []
+    win = 5  # ± frames for local median
+
     for i in range(bands.shape[1]):
+        # --- handle silence ---
         if energy[i] <= energy_thresh:
-            leds=""
-            for b in range(bands.shape[0]):
-                leds = leds+f"0 "
-            out.append(leds+"<EOT>")
+            if SOFT_SILENCE:
+                strength = energy[i] / (energy_thresh + 1e-6)
+                leds = " ".join(
+                    ["1" if np.random.rand() < strength * v else "0" for v in bands[:, i]]
+                ) + " <EOT>"
+            else:
+                leds = " ".join(["0"] * bands.shape[0]) + " <EOT>"
+            out.append(leds)
             continue
 
-        frame = bands[:, i]
-        mean_energy = float(np.mean(frame))
-        dynamic_thresh = mean_energy * sensitivity
-
-        leds = ""
+        # --- active frame: same local-median rule as features ---
+        row_bits = []
         for b in range(bands.shape[0]):
-            state = "1" if frame[b] >= dynamic_thresh else "0"
-            leds = leds+f"{state} "
-        out.append(leds+"<EOT>")
+            local = bands[b, max(0, i - win): i + win + 1]
+            band_thresh = float(np.median(local))
+            row_bits.append("1" if bands[b, i] > band_thresh else "0")
+
+        out.append(" ".join(row_bits) + " <EOT>")
+
     return out
 
 # ---------------- PROCESS ONE SONG ----------------
 def process_one(song_path: Path, out_dir: Path, avg_n: int, sensitivity: float):
-    """Extract features + generate commands for one song (sum-based energy)."""
     print(f"🎧 Processing {song_path.name}")
     y, _ = librosa.load(str(song_path), sr=SR, mono=True)
     if not np.allclose(y, 0.0):
         y = librosa.util.normalize(y)
+    # pre-emphasis to balance highs
+    y = np.append(y[0], y[1:] - 0.97 * y[:-1])
 
-    # compute 8 frequency bands
-    bands = compute_bands(y)
+    # compute Mel frequency bands
+    bands = compute_mel_bands(y)
     bands_c = compress_frames(bands, avg_n=avg_n)
 
-    # 🔥 NEW: use SUM instead of MEAN for total amplitude energy
+    # total energy (per frame)
     energy = np.sum(bands_c, axis=0)
-    energy /= np.max(energy) + 1e-9  # normalize to 0–1
+    energy /= np.max(energy) + 1e-9
 
     # FEATURES
     feature_lines = []
     for i in range(bands_c.shape[1]):
         row = "<FRAME> "
-        if energy[i] > ENERGY_THRESH:
-            vals = [bands_c[b, i] for b in range(bands_c.shape[0])]
-            for c in vals:
-                if c > ENERGY_THRESH:
-                    row = row + "HIGH "
-                else:
-                    row = row + "LOW "
-            feature_lines.append(row)
+        if energy[i] > FRAME_ENERGY_THRESH:
+            for b, c in enumerate(bands_c[:, i]):
+                band_thresh = np.median(bands_c[b, max(0, i - 3):i + 3])  # local median ±3 frames
+                row += "HIGH " if c > band_thresh else "LOW "
+            feature_lines.append(row + "<SEP>")
 
     # COMMANDS — perfectly synced with features
     command_lines = build_grouped_commands_synced(
         bands=bands_c,
         energy=energy,
-        energy_thresh=ENERGY_THRESH,
-        sensitivity=sensitivity
+        energy_thresh=FRAME_ENERGY_THRESH,
+        sensitivity=sensitivity,
     )
 
     # save outputs
@@ -112,8 +132,11 @@ def process_one(song_path: Path, out_dir: Path, avg_n: int, sensitivity: float):
     (out_dir / f"{base}_features.txt").write_text("\n".join(feature_lines) + "\n")
     (out_dir / f"{base}_commands.txt").write_text("\n".join(command_lines) + "\n")
 
+    # Report
+    highs = sum(line.count("1") for line in command_lines)
+    lows = sum(line.count("0") for line in command_lines)
     print(f"✅ Done → {base}_features.txt / {base}_commands.txt")
-    print(f"   Frames: {len(feature_lines)}  (commands match)\n")
+    print(f"   Frames: {len(feature_lines)} | HIGHs: {highs} | LOWs: {lows}\n")
 
 # ---------------- MAIN ----------------
 def main():
